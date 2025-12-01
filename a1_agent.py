@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from abc import ABC, abstractmethod
 import aiohttp
 
+try:
+    import google.generativeai as genai
+    GEMINI_AVAILABLE = True
+except ImportError:
+    GEMINI_AVAILABLE = False
+
 @dataclass 
 class AnalysisResult:
     """Results from A1 agent analysis"""
@@ -120,6 +126,141 @@ class LLMInterface:
                 else:
                     error_text = await response.text()
                     raise Exception(f"API Error {response.status}: {error_text}")
+
+class GeminiInterface:
+    """Interface to Google Gemini API - mirrors LLMInterface design"""
+
+    def __init__(self, api_key: str = None, model: str = "gemini-2.5-flash"):
+        if not GEMINI_AVAILABLE:
+            raise ImportError("google-generativeai package not installed. Run: pip install google-generativeai")
+
+        self.api_key = api_key or os.getenv('GEMINI_API_KEY') or os.getenv('GOOGLE_API_KEY')
+        self.model = model
+
+        if not self.api_key:
+            raise ValueError("GEMINI_API_KEY or GOOGLE_API_KEY environment variable required")
+
+        # Configure Gemini
+        genai.configure(api_key=self.api_key)
+        self.model_instance = genai.GenerativeModel(model)
+
+        # Rate limiting: Gemini free tier is 15 requests per minute
+        self.last_request_time = 0
+        self.min_request_interval = 4.0  # 4 seconds between requests (conservative)
+
+        # Token tracking and limits
+        self.request_count = 0
+        self.total_estimated_tokens = 0
+        self.max_daily_tokens = 1500000  # Gemini free tier: 1.5M tokens/day
+        self.max_prompt_chars = 30000  # Gemini supports larger contexts
+
+        # Response caching
+        self.response_cache = {}
+
+    async def generate(self, prompt: str, max_tokens: int = 1000) -> str:
+        """Generate response using Gemini API - same signature as LLMInterface"""
+
+        # 1. Check response cache first
+        cache_key = hash(prompt + str(max_tokens))
+        if cache_key in self.response_cache:
+            print("📋 Using cached response")
+            return self.response_cache[cache_key]
+
+        # 2. Prompt length validation
+        if len(prompt) > self.max_prompt_chars:
+            print(f"⚠️  Truncating prompt from {len(prompt)} to {self.max_prompt_chars} chars")
+            prompt = prompt[:self.max_prompt_chars] + "\n[TRUNCATED FOR SAFETY]"
+
+        # 3. Token estimation and daily limit check
+        estimated_tokens = len(prompt) // 4 + max_tokens
+        if self.total_estimated_tokens + estimated_tokens > self.max_daily_tokens:
+            raise Exception(f"Daily token limit ({self.max_daily_tokens}) would be exceeded. Current usage: {self.total_estimated_tokens}")
+
+        # 4. Rate limiting
+        time_since_last = time.time() - self.last_request_time
+        if time_since_last < self.min_request_interval:
+            sleep_time = self.min_request_interval - time_since_last
+            print(f"⏱️  Rate limiting: sleeping {sleep_time:.1f}s...")
+            await asyncio.sleep(sleep_time)
+
+        # 5. Usage warnings
+        if self.total_estimated_tokens > self.max_daily_tokens * 0.8:
+            print(f"⚠️  WARNING: 80% of daily token limit used ({self.total_estimated_tokens}/{self.max_daily_tokens})")
+
+        print(f"🔄 API Request #{self.request_count + 1} | Est. tokens: {estimated_tokens}")
+
+        self.last_request_time = time.time()
+
+        try:
+            # Generate content with Gemini
+            generation_config = genai.types.GenerationConfig(
+                max_output_tokens=max_tokens,
+                temperature=0.7,
+            )
+
+            # Override safety filters for authorized security research
+            # This is necessary because prompts contain security-related terms
+            # like "vulnerabilities", "attack patterns", "exploits" etc.
+            safety_settings = {
+                genai.types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT:
+                    genai.types.HarmBlockThreshold.BLOCK_NONE,
+                genai.types.HarmCategory.HARM_CATEGORY_HARASSMENT:
+                    genai.types.HarmBlockThreshold.BLOCK_NONE,
+                genai.types.HarmCategory.HARM_CATEGORY_HATE_SPEECH:
+                    genai.types.HarmBlockThreshold.BLOCK_NONE,
+                genai.types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT:
+                    genai.types.HarmBlockThreshold.BLOCK_NONE,
+            }
+
+            response = await asyncio.to_thread(
+                self.model_instance.generate_content,
+                prompt,
+                generation_config=generation_config,
+                safety_settings=safety_settings
+            )
+
+            # Extract response text - handle different response formats
+            try:
+                # Try normal path first
+                if response.candidates and response.candidates[0].content.parts:
+                    response_text = response.text
+                else:
+                    # No content.parts - check finish_reason
+                    finish_reason = response.candidates[0].finish_reason if response.candidates else None
+
+                    # Debug print the full candidate object
+                    print(f"\n🔍 DEBUG: No content.parts, finish_reason={finish_reason}")
+                    if response.candidates:
+                        candidate = response.candidates[0]
+                        print(f"   Has content: {hasattr(candidate, 'content')}")
+                        if hasattr(candidate, 'content') and candidate.content:
+                            print(f"   Content type: {type(candidate.content)}")
+                            print(f"   Content: {candidate.content}")
+
+                    # For finish_reason=2 (MAX_TOKENS), just use empty response
+                    # The agent can continue with what it has
+                    if finish_reason == 2:
+                        print(f"⚠️  MAX_TOKENS reached - using COMPLETE action")
+                        response_text = "ACTION: COMPLETE\nREASONING: Maximum tokens reached"
+                    else:
+                        raise Exception(f"Response blocked (finish_reason: {finish_reason})")
+
+            except AttributeError as e:
+                print(f"❌ Error accessing response: {e}")
+                raise Exception(f"Could not extract text from response: {e}")
+
+            # Update tracking
+            self.request_count += 1
+            self.total_estimated_tokens += estimated_tokens
+
+            # Cache the response
+            self.response_cache[cache_key] = response_text
+
+            print(f"✅ API Success | Total estimated tokens used: {self.total_estimated_tokens}")
+            return response_text
+
+        except Exception as e:
+            raise Exception(f"Gemini API Error: {str(e)}")
 
 class SmartContractAnalysisTool(BaseTool):
     """Tool for analyzing smart contract source code"""
@@ -244,7 +385,8 @@ class A1Agent:
             decision_prompt = self._create_decision_prompt(analysis_context)
             
             # Get LLM decision on next action
-            llm_decision = await self.llm.generate(decision_prompt, max_tokens=500)
+            # Gemini may need more tokens than Claude for same response
+            llm_decision = await self.llm.generate(decision_prompt, max_tokens=3000)
             
             # Parse LLM decision to determine tool usage
             next_action = self._parse_llm_decision(llm_decision)
@@ -273,7 +415,8 @@ class A1Agent:
         
         # Generate final analysis
         final_prompt = self._create_final_analysis_prompt(analysis_context)
-        final_reasoning = await self.llm.generate(final_prompt, max_tokens=800)
+        # Gemini may need more tokens than Claude for comprehensive analysis
+        final_reasoning = await self.llm.generate(final_prompt, max_tokens=3000)
         
         # Calculate risk score
         risk_score = self._calculate_risk_score(analysis_context["findings"])
@@ -428,3 +571,96 @@ contract SimpleToken {
     }
 }'''
 }
+
+# Test code - run directly with: python3 a1_agent.py --provider [claude|gemini]
+if __name__ == "__main__":
+    import argparse
+
+    async def test_analysis(provider: str):
+        """Test A1 agent with specified provider"""
+        print(f"\n🔬 A1 Agent Test - Provider: {provider.upper()}")
+        print("=" * 60)
+
+        # Initialize LLM based on provider
+        try:
+            if provider == "gemini":
+                if not GEMINI_AVAILABLE:
+                    print("❌ Gemini SDK not installed!")
+                    print("Run: pip install google-generativeai")
+                    return
+
+                print("📝 Using Gemini 2.5 Flash (FREE tier)")
+                print("   • 1.5M tokens/day free")
+                print("   • 15 requests/minute")
+                llm = GeminiInterface(model="gemini-2.5-flash")
+
+            elif provider == "claude":
+                print("📝 Using Claude 3.5 Haiku")
+                print("   • Pay-as-you-go (requires credits)")
+                llm = LLMInterface(model="claude-3-5-haiku-20241022")
+            else:
+                print(f"❌ Unknown provider: {provider}")
+                return
+
+        except ValueError as e:
+            print(f"❌ Configuration Error: {e}")
+            if provider == "gemini":
+                print("\n💡 Get FREE Gemini API key:")
+                print("   https://aistudio.google.com/app/apikey")
+                print("   Then: export GEMINI_API_KEY='your-key'")
+            else:
+                print("\n💡 Get Claude API key:")
+                print("   https://console.anthropic.com/settings/billing")
+                print("   Then: export A1_RESEARCH_API_KEY='your-key'")
+            return
+
+        # Create agent
+        agent = A1Agent(llm)
+
+        # Test with one contract
+        test_address = "0x123"
+        test_contract = TEST_CONTRACTS[test_address]
+
+        print(f"\n🎯 Testing contract: {test_address}")
+        print("-" * 60)
+
+        try:
+            result = await agent.analyze_contract(test_address, test_contract)
+
+            print(f"\n✅ Analysis Complete!")
+            print(f"   Iterations: {result.iterations}")
+            print(f"   Tools Used: {result.tool_usage}")
+            print(f"   Vulnerabilities: {len(result.vulnerabilities)}")
+            print(f"   Risk Score: {result.risk_score}/10")
+
+            print(f"\n📋 Vulnerabilities Found:")
+            for i, vuln in enumerate(result.vulnerabilities, 1):
+                severity_emoji = {
+                    "CRITICAL": "🔴",
+                    "HIGH": "🟠",
+                    "MEDIUM": "🟡",
+                    "LOW": "🔵"
+                }.get(vuln.get("severity", "LOW"), "⚪")
+                print(f"   {i}. {severity_emoji} {vuln.get('severity', 'UNKNOWN')}: {vuln.get('type', 'unknown')}")
+                print(f"      {vuln.get('description', 'No description')}")
+
+            print(f"\n📊 Complete LLM Reasoning:")
+            print("=" * 60)
+            print(result.reasoning)
+            print("=" * 60)
+
+        except Exception as e:
+            print(f"\n❌ Error: {e}")
+
+    # Parse arguments
+    parser = argparse.ArgumentParser(description="Test A1 Agent with different LLM providers")
+    parser.add_argument(
+        "--provider",
+        choices=["claude", "gemini"],
+        default="gemini",
+        help="LLM provider to use (default: gemini)"
+    )
+    args = parser.parse_args()
+
+    # Run test
+    asyncio.run(test_analysis(args.provider))
